@@ -1,0 +1,130 @@
+name: CI
+
+# Runs only when started by hand (Actions > CI > Run workflow, or
+# `gh workflow run ci.yml --ref main`). Pushes, pull requests and tags start
+# nothing, so no run uses minutes unasked.
+#
+# Linux: the CLI and the library with GCC; test_pack (known answers, files of the
+# reference tools, bombs, every allocation failing, mutation fuzzing) again under
+# ASan + UBSan + LSan and under Clang's trapping UBSan; disk write failures; the
+# library embedded; the CLI contract with GCC and Clang outputs compared byte for
+# byte and with test/golden.json; interoperability with Python, zstd, gzip, tar,
+# bsdtar, zip and unzip; the benchmark and every audit gate, the wasm32 module run
+# in Node and the ARM64 syntax check included; then the same build and tests with
+# Clang. With all_platforms, the build, tests, benchmark and program audit also run
+# on macOS (Apple silicon) and Windows (gh workflow run ci.yml -f all_platforms=true).
+on:
+  workflow_dispatch:
+    inputs:
+      all_platforms:
+        description: Also build, test and audit on macOS and Windows
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  linux:
+    name: Linux (GCC and Clang, sanitizers, interoperability, bench, audit, wasm32)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      REQUIRE_WASM: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Toolchain and the reference tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld mingw-w64-x86-64-dev zstd zip unzip libarchive-tools
+          gcc --version | head -n 1
+          clang --version | head -n 1
+          python3 --version
+          zstd --version
+          node --version
+
+      - name: Build the CLI and the library (GCC)
+        run: ./build.sh build
+
+      - name: Tests (units, fuzz, sanitizers, write failures, embedding, CLI contract, interoperability)
+        run: ./build.sh test
+
+      - name: Benchmark (shared runners, informative)
+        continue-on-error: true
+        run: ./build.sh bench
+
+      - name: Audit (binaries, source, workflows, privacy, arm64, wasm)
+        env:
+          AUDIT_IDENTITY: 0
+        run: ./build.sh audit
+
+      - name: The same with Clang
+        env:
+          CC: clang
+        run: |
+          rm -rf build/obj build/*.a build/acuens-pack
+          ./build.sh build
+          SANITIZE=0 ./build.sh test
+          ./build.sh audit binaries
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: parity-and-wasm
+          path: |
+            build/parity.json
+            build/acuens_pack.wasm
+          if-no-files-found: error
+          retention-days: 1
+
+  other:
+    name: Build and test on ${{ matrix.os }}
+    needs: linux
+    if: ${{ inputs.all_platforms }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The runner's MSYS2 provides a native MinGW-w64 gcc (UCRT), clang and objdump.
+      - name: MinGW-w64 gcc and clang (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          pkgs=
+          [ -x /c/msys64/ucrt64/bin/gcc.exe ] || pkgs="$pkgs mingw-w64-ucrt-x86_64-gcc"
+          [ -x /c/msys64/ucrt64/bin/clang.exe ] || pkgs="$pkgs mingw-w64-ucrt-x86_64-clang"
+          [ -x /c/msys64/ucrt64/bin/ld.lld.exe ] || pkgs="$pkgs mingw-w64-ucrt-x86_64-lld"
+          if [ -n "$pkgs" ]; then /c/msys64/usr/bin/pacman.exe -Sy --noconfirm --needed $pkgs; fi
+          echo 'C:\msys64\ucrt64\bin' >> "$GITHUB_PATH"
+
+      - name: Build the CLI and the library
+        run: ./build.sh build
+
+      - name: Tests (units, fuzz, trapping UBSan, write failures, embedding, CLI contract, interoperability)
+        run: ./build.sh test
+
+      - name: Benchmark (shared runners, informative)
+        continue-on-error: true
+        run: ./build.sh bench
+
+      - name: Audit the program (size, imports, hardening, symbols, self-test), the source and arm64
+        run: |
+          ./build.sh audit binaries
+          ./build.sh audit source
+          ./build.sh audit arm64

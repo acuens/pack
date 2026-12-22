@@ -1,0 +1,6 @@
+* text=auto eol=lf
+*.zst binary
+*.gz binary
+*.zz binary
+*.zip binary
+*.dict binary
