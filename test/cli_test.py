@@ -15,6 +15,7 @@ import json
 import os
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
@@ -337,6 +338,39 @@ def hostile(kind, name, target=None, data=b"evil"):
     return b.getvalue()
 
 
+def linked(kind, entries):
+    """an archive of links: (type, name, target)"""
+    b = io.BytesIO()
+    if kind == "zip":
+        with zipfile.ZipFile(b, "w") as z:
+            for _, name, target in entries:
+                i = zipfile.ZipInfo("x")
+                i.filename, i.create_system, i.external_attr = name, 3, (stat.S_IFLNK | 0o777) << 16
+                z.writestr(i, target)
+    else:
+        with tarfile.open(fileobj=b, mode="w:gz" if kind == "tar.gz" else "w", format=tarfile.USTAR_FORMAT) as t:
+            for kind_of, name, target in entries:
+                i = tarfile.TarInfo(name)
+                i.type, i.linkname = kind_of, target
+                t.addfile(i)
+    return b.getvalue()
+
+
+def shared_zip(n):
+    """n entries in a row, as the directory tells; the local headers put the data of each at the end"""
+    plain = bytes(1 << 20)
+    c = zlib.compressobj(9, zlib.DEFLATED, -15)
+    data = c.compress(plain) + c.flush()
+    crc, step = zlib.crc32(plain), 30 + 3 + len(data)
+    body, directory = b"", b""
+    for i in range(n):
+        name = b"%03d" % i
+        same = struct.pack("<HHHHHIIIHH", 20, 0, 8, 0, 33, crc, len(data), len(plain), 3, 0)
+        body += b"PK\3\4" + same[:-2] + struct.pack("<H", (n - 1 - i) * step) + name + data
+        directory += b"PK\1\2" + struct.pack("<H", 0x314) + same + struct.pack("<HHHII", 0, 0, 0, 0o100644 << 16, i * step) + name
+    return body + directory + b"PK\5\6" + struct.pack("<HHHHIIH", 0, 0, n, n, len(directory), len(body), 0)
+
+
 def test_hostile():
     names = ["../evil", "a/../../evil", "/evil", "..\\evil", "C:\\evil", "C:evil", "\\\\host\\share\\evil", "\\evil", "a/.."]
     for kind in ("zip", "tar", "tar.gz"):
@@ -353,6 +387,35 @@ def test_hostile():
         a = write(path("evil", kind, "good", "a." + kind), hostile(kind, "d/link", "../inside"))
         j = ask("extract", a, "-C", path("evil", kind, "good", "out", "x"))
         check((j.get("links"), j.get("skipped")) == ((0, 1) if WINDOWS else (1, 0)), "a link inside: %s" % j)
+    # links that POSIX and Windows place at different depths, and a hard link that would move one up
+    sym, hard, deep = tarfile.SYMTYPE, tarfile.LNKTYPE, "a/b/c/sym"
+    for i, (what, entries, kinds) in enumerate((
+            ("a link named with backslashes", [(sym, "a\\b\\c\\sym", "../../../secret")], ("zip", "tar", "tar.gz")),
+            ("a link named .\\", [(sym, "d/.\\", "../secret")], ("zip", "tar")),
+            ("a link through one named .\\", [(sym, "d/k", ".."), (sym, "d/.\\", "k"), (sym, "d/leak", ".\\/../secret")], ("zip", "tar")),
+            ("a hard link to a link", [(sym, deep, "../../../secret"), (hard, "leak", deep)], ("tar", "tar.gz")),
+            ("a hard link to a link that was there", [(hard, "leak", "there")], ("tar",)),
+            ("a hard link to a directory", [(hard, "leak", "real")], ("tar",)))):
+        for kind in kinds:
+            base = path("evil", "links", "%d-%s" % (i, kind), "secret")
+            write(base, b"secret")
+            base = os.path.dirname(base)
+            out = os.path.join(base, "out")
+            os.makedirs(os.path.join(out, "real"))
+            if not WINDOWS:
+                os.symlink("../secret", os.path.join(out, "there"))
+            a = write(os.path.join(base, "a." + kind), linked(kind, entries))
+            j = ask("extract", a, "-C", out, want=1)
+            if not WINDOWS:
+                check("unsafe path" in j.get("error", ""), "%s in %s: %s" % (what, kind, j))
+            made = [os.path.join(d, n) for d, ds, fs in os.walk(out) for n in ds + fs]
+            leaks = [os.path.relpath(p, out) for p in made if os.path.realpath(p) == os.path.realpath(os.path.join(base, "secret")) and os.path.basename(p) != "there"]
+            check(not leaks and not os.path.lexists(os.path.join(out, "leak")), "%s in %s leads out: %s" % (what, kind, leaks))
+    # 60 entries whose local extra fields all end at one and the same MiB of zeros
+    a = write(path("evil", "shared.zip"), shared_zip(60))
+    check(len(ask("list", a).get("entries", [])) == 60, "the directory of a quadratic bomb")
+    ask("extract", a, "-C", path("evil", "shared", "x")[:-2], want=1)
+    check(not tree(path("evil", "shared", "x")[:-2]), "a quadratic bomb: %s" % tree(path("evil", "shared", "x")[:-2]))
     bomb = write(path("evil", "bomb.zip"), b"")
     with zipfile.ZipFile(bomb, "w", zipfile.ZIP_DEFLATED) as z:
         for i in range(5):

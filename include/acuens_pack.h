@@ -233,7 +233,8 @@ typedef struct apack_limits { /* 0: the default, APACK_NO_LIMIT: none */
 /* APACK_OK for a relative path that stays below its directory on every system: APACK_ERR_PATH for
  * an empty one, "/x", "\x", "C:x", any ".." component (between / or \) and NUL bytes. */
 int apack_path_check(const char *name, size_t n);
-/* A symbolic link `name` to `target`: relative, ".." only in front, and never above the root. */
+/* A symbolic link `name` to `target`: relative, ".." only in front, and never above the root, whether
+ * a backslash separates (Windows) or is part of a name (POSIX). */
 int apack_link_check(const char *name, size_t n, const char *target, size_t target_n);
 
 /* --- ZIP. Entries are read in any order. The io object is copied; its ctx must outlive the archive. */

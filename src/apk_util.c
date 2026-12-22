@@ -310,18 +310,18 @@ static int rooted(const char *s, size_t n) {
     return 0;
 }
 
-/* the next component from *i on: 0 none left, 1 a name, 2 "." or nothing, 3 ".." (also with dots and
- * spaces behind it, which Windows drops) */
-static int component(const char *s, size_t n, size_t *i) {
+/* the next component from *i on: 0 none left, 1 a name, 2 "." or nothing, 3 "..". win: the way Windows
+ * reads it, where a backslash separates too and dots and spaces at the end are dropped */
+static int component(const char *s, size_t n, size_t *i, int win) {
     size_t a = *i, e, k;
     if (a >= n) return 0;
-    for (e = a; e < n && !is_sep(s[e]); e++) {
+    for (e = a; e < n && s[e] != '/' && !(win && s[e] == '\\'); e++) {
     }
     *i = e + 1;
     if (e == a || (e == a + 1 && s[a] == '.')) return 2;
     if (s[a] != '.' || s[a + 1] != '.') return 1;
     for (k = a + 2; k < e; k++)
-        if (s[k] != '.' && s[k] != ' ') return 1;
+        if (!win || (s[k] != '.' && s[k] != ' ')) return 1;
     return 3;
 }
 
@@ -329,23 +329,32 @@ int apack_path_check(const char *name, size_t n) {
     size_t i = 0;
     int k;
     if (!name || rooted(name, n)) return APACK_ERR_PATH;
-    while ((k = component(name, n, &i)) != 0)
+    while ((k = component(name, n, &i, 1)) != 0) /* what is ".." to POSIX is so to Windows */
         if (k == 3) return APACK_ERR_PATH;
     return APACK_OK;
 }
 
+/* Read both ways, as POSIX and as Windows do: "a\b\l" is a link in a/b to one and in the root to the
+ * other, ".\" is a name to one and nothing to the other. The link must stay inside whoever is right. */
 int apack_link_check(const char *name, size_t n, const char *target, size_t target_n) {
-    size_t i = 0, depth = 0;
-    int k, down = 0;
+    size_t i, depth = SIZE_MAX; /* of the directory the link is in: the smaller one */
+    int k, win;
     if (apack_path_check(name, n) || !target || rooted(target, target_n)) return APACK_ERR_PATH;
-    while ((k = component(name, n, &i)) != 0) depth += k == 1;
-    if (!depth) return APACK_ERR_PATH;
-    depth--; /* the directory the link is in */
-    for (i = 0; (k = component(target, target_n, &i)) != 0;) {
-        if (k == 1) down = 1;
-        if (k != 3) continue;
-        if (down || !depth) return APACK_ERR_PATH; /* "a/.." may leave through a link a */
-        depth--;
+    for (win = 0; win < 2; win++) {
+        size_t names = 0;
+        for (i = 0; (k = component(name, n, &i, win)) != 0;) names += k == 1;
+        if (!names) return APACK_ERR_PATH;
+        if (names - 1 < depth) depth = names - 1;
+    }
+    for (win = 0; win < 2; win++) {
+        size_t left = depth;
+        int down = 0;
+        for (i = 0; (k = component(target, target_n, &i, win)) != 0;) {
+            if (k == 1) down = 1;
+            if (k != 3) continue;
+            if (down || !left) return APACK_ERR_PATH; /* "a/.." may leave through a link a */
+            left--;
+        }
     }
     return APACK_OK;
 }

@@ -39,7 +39,8 @@ acuens-pack --selftest | --bench | --version | --help
   TAR is read once, front to back: entries before the unsafe one are out already.
 - **Limits**: `--max-out` is per output or entry (default 16 GiB), `--max-total` per archive (64 GiB;
   of a TAR its headers count too). Set both for archives from strangers.
-- **Links**: symbolic links that leave DIR are refused. On Windows links are not made; `skipped` counts them.
+- **Links**: symbolic links that leave DIR are refused, and hard links to anything but a file in DIR.
+  On Windows symbolic links are not made; `skipped` counts them.
 - **`create`** stores names relative to what you pass: `create -o a.zip src` holds `src/...`,
   `cd src && create -o ../a.zip .` holds the content. Sorted by name, duplicates once, the archive itself left out.
 - **`--deterministic`**: no times, owners or odd permissions, and the same bytes on every system.

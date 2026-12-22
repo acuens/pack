@@ -701,6 +701,7 @@ static void set_time(int fd, const char *name, int64_t mtime) { /* name NULL: fd
 
 int apk_place(const char *dir, const apack_entry *e, const char *link, size_t link_n, apk_pull pull, void *ctx, int *skipped) {
     char name[256], tmp[TMP_LEN], from[256], *p, *target = NULL;
+    struct stat st;
     int rc, root, fd = -1, src = -1, i;
     *skipped = 0;
     if (!dir) return APACK_ERR_ARG;
@@ -725,6 +726,13 @@ int apk_place(const char *dir, const apack_entry *e, const char *link, size_t li
         if (again < 0 || (src = walk(again, link, link_n, 0, from)) < 0) {
             close(root);
             return again < 0 ? APACK_ERR_IO : src;
+        }
+        /* a second name for a symbolic link would take its target to another depth */
+        rc = fstatat(src, from, &st, AT_SYMLINK_NOFOLLOW) ? APACK_ERR_IO : S_ISREG(st.st_mode) ? APACK_OK : APACK_ERR_PATH;
+        if (rc) {
+            close(src);
+            close(root);
+            return rc;
         }
     }
     if ((fd = walk(root, e->name, e->name_len, 1, name)) < 0) {

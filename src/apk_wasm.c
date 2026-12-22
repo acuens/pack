@@ -37,7 +37,8 @@ typedef struct block {
 
 extern uint8_t __heap_base;
 static block *g_free;
-static uintptr_t g_top, g_end;
+static uintptr_t g_top, g_end;  /* at 4 GiB both wrap to 0: that is no sign of a first call */
+static int g_init, g_exhausted; /* exhausted: g_top is at 4 GiB, only the list has memory */
 
 void *apk_sys_malloc(size_t n) {
     block **at, *b;
@@ -57,11 +58,14 @@ void *apk_sys_malloc(size_t n) {
         }
         return b + 1;
     }
-    if (!g_top) {
+    if (g_exhausted) return NULL;
+    if (!g_init) {
+        g_init = 1;
         g_top = ((uintptr_t)&__heap_base + 15) & ~(uintptr_t)15;
         g_end = (uintptr_t)__builtin_wasm_memory_size(0) << 16;
     }
-    if (g_end - g_top < need) { /* at 4 GiB g_end wraps to 0, and the difference is still right */
+    if (need > (uintptr_t)0 - g_top) return NULL; /* past 4 GiB */
+    if (g_end - g_top < need) { /* right with a g_end of 0 too */
         const size_t pages = (need - (g_end - g_top) + 65535) >> 16;
         if (__builtin_wasm_memory_grow(0, pages) == (size_t)-1) return NULL;
         g_end += pages << 16;
@@ -69,6 +73,7 @@ void *apk_sys_malloc(size_t n) {
     b = (block *)g_top;
     b->size = need;
     g_top += need;
+    if (!g_top) g_exhausted = 1;
     return b + 1;
 }
 

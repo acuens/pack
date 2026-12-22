@@ -22,6 +22,7 @@ enum { BUF = 1 << 16, SMALL = 1 << 22, LINK_MAX = 1 << 16, CD_MAX = 1 << 29 };
 
 typedef struct item {
     uint64_t off, packed, size; /* off: of the local header, from the start of the file */
+    uint64_t limit;             /* where the next entry or the directory starts: its data ends before */
     int64_t mtime;
     size_t raw, name; /* in z->cd: the name as stored, and as UTF-8 */
     uint32_t name_len, crc, mode;
@@ -191,22 +192,29 @@ static int by_offset(const void *a, const void *b, void *ctx) {
     return x < y ? -1 : x > y;
 }
 
-/* no two entries may share a byte */
-static int apart(const apack_zip *z) {
+/* No two entries may share a byte: by the directory's numbers here, and by each one's limit once
+ * its local header has told how long the extra field in front of the data is. */
+static int apart(apack_zip *z) {
     uint64_t *v;
     size_t i;
     int rc = APACK_OK;
 #define SPAN(it) (30 + (it)->raw_len + (it)->packed)
     for (i = 1; i < z->n && z->items[i].off >= z->items[i - 1].off + SPAN(&z->items[i - 1]); i++) {
     }
-    if (i >= z->n) return APACK_OK; /* in order already, as nearly always */
+    if (i >= z->n) { /* in order already, as nearly always */
+        for (i = 0; i < z->n; i++) z->items[i].limit = i + 1 < z->n ? z->items[i + 1].off : z->dir_at;
+        return APACK_OK;
+    }
     if (z->n > APK_ALLOC_MAX / (2 * sizeof *v)) return APACK_ERR_LIMIT;
     if (!(v = (uint64_t *)apk_malloc(z->n * 2 * sizeof *v))) return APACK_ERR_NOMEM;
-    for (i = 0; i < z->n; i++) v[2 * i] = z->items[i].off, v[2 * i + 1] = SPAN(&z->items[i]);
-#undef SPAN
+    for (i = 0; i < z->n; i++) v[2 * i] = z->items[i].off, v[2 * i + 1] = i;
     apk_sort(v, z->n, 2 * sizeof *v, by_offset, NULL);
-    for (i = 1; i < z->n; i++)
-        if (v[2 * i] < v[2 * i - 2] + v[2 * i - 1]) rc = APACK_ERR_CORRUPT;
+    for (i = 0; i < z->n; i++) {
+        item *const it = &z->items[(size_t)v[2 * i + 1]];
+        it->limit = i + 1 < z->n ? v[2 * i + 2] : z->dir_at;
+        if (it->limit < it->off + SPAN(it)) rc = APACK_ERR_CORRUPT;
+    }
+#undef SPAN
     apk_free(v);
     return rc;
 }
@@ -354,6 +362,7 @@ int apack_zip_entry(const apack_zip *z, size_t i, apack_entry *e) {
 
 static int start(apack_zip *z, size_t i) {
     const item *const it = &z->items[i];
+    const uint64_t most = it->size < APACK_NO_LIMIT ? it->size + 1 : APACK_NO_LIMIT; /* one more shows that it is too long */
     uint8_t h[30];
     size_t nl, k;
     int rc;
@@ -372,15 +381,15 @@ static int start(apack_zip *z, size_t i) {
         k += m;
     }
     z->at = it->off + 30 + nl + apk_le16(h + 28);
-    if (z->at > z->dir_at || it->packed > z->dir_at - z->at) return APACK_ERR_CORRUPT;
+    if (z->at > it->limit || it->packed > it->limit - z->at) return APACK_ERR_CORRUPT; /* into the next entry */
     memset(&z->c, 0, sizeof z->c);
     if (it->method == APACK_DEFLATE) {
         if (!z->zd && (rc = apack_zdec_new(&z->zd, APACK_RAW, 0)) != 0) return rc;
-        apk_zdec_reset(z->zd, it->size + 1);
+        apk_zdec_reset(z->zd, most);
         z->c.zd = z->zd;
     } else if (it->method == APACK_ZSTD) {
         if (!z->sd && (rc = apack_zstd_dec_new(&z->sd, NULL, z->max_window, 0)) != 0) return rc;
-        apk_zstd_dec_reset(z->sd, it->size + 1);
+        apk_zstd_dec_reset(z->sd, most);
         z->c.sd = z->sd;
     }
     z->total += it->size;

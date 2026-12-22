@@ -65,9 +65,11 @@ to back through it, plain or through a decoder. Writers never seek.
 **ZIP reading** trusts the central directory and checks it: the end record must reach exactly to the
 end of the file, entries must not overlap, sizes of 2^32 - 1 need their ZIP64 field, the local header
 must carry the same name and method, compressed data must be used up exactly, size and CRC-32 must
-match. **ZIP writing** compresses entries up to 4 MiB in memory, so that their headers are complete and
-incompressible ones are stored; larger ones stream, with a data descriptor. ZIP64 fields appear only
-where a number needs them.
+match. The length of a local header's extra field is known only when an entry is read; its data must
+then end before the next entry starts, or many entries could share one piece of data. **ZIP writing**
+compresses entries up to 4 MiB in memory, so that their headers are complete and incompressible ones
+are stored; larger ones stream, with a data descriptor. ZIP64 fields appear only where a number needs
+them.
 
 **TAR reading** knows ustar, PAX (`x` and `g`), GNU `L` and `K` and base-256 numbers, in headers summed
 with signed or unsigned bytes; metadata is limited to 1 MiB. After the last entry the rest of a
@@ -80,7 +82,10 @@ A name must pass `apack_path_check`: relative, no `..`, no drive, no NUL. Then t
 component at a time. POSIX: `openat` with `O_NOFOLLOW`, so a link planted earlier, by the same archive or
 by someone else, is refused and not followed. Windows: every component is checked for reparse points,
 and names the system would bend (`NUL`, `COM1`, `a:b`, trailing dots or spaces) are refused. A symbolic
-link's target may contain `..` only in front and may not climb above the root of the extraction.
+link's target may contain `..` only in front and may not climb above the root of the extraction. Name
+and target are read both ways, with `\` as a separator and as part of a name, and must pass both: the
+link `a\b\l` lies in `a/b` on Windows and in the root on POSIX. A hard link's target must be a regular
+file: a second name for a symbolic link would take its target to another depth.
 
 Files are written as `.apk-<16 hex digits>.t` next to their place and renamed when complete, with
 their time and permissions set (never setuid or setgid). An interrupted or failed run leaves the old

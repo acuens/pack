@@ -181,7 +181,8 @@ static int t_paths(uint8_t *b) {
     static const char *const BAD[] = {"", "/etc/passwd", "\\x", "C:x", "c:/x", "..", "a/../b", "a\\..\\..\\b", "../x", "a/.. /b", "\\\\server\\x"};
     size_t i;
     int ok = !apack_path_check("a/b..c/.d", 9) && apack_path_check("a\0b", 3) && !apack_link_check("a/l", 3, "../b", 4) &&
-             apack_link_check("a/l", 3, "../../b", 7) && apack_link_check("l", 1, "/x", 2) && apack_link_check("a/l", 3, "x/../../../y", 12);
+             apack_link_check("a/l", 3, "../../b", 7) && apack_link_check("l", 1, "/x", 2) && apack_link_check("a/l", 3, "x/../../../y", 12) &&
+             apack_link_check("a\\b\\l", 5, "../x", 4) && apack_link_check("a/.\\", 4, "../x", 4) && apack_link_check("a/l", 3, ".\\/../x", 7);
     (void)b;
     for (i = 0; i < sizeof BAD / sizeof *BAD; i++) ok &= apack_path_check(BAD[i], strlen(BAD[i])) == APACK_ERR_PATH;
     return ok;

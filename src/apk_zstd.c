@@ -697,6 +697,8 @@ static int block_size(const frame *f, const uint8_t *p) {
 
 /* ------------------------------------------------------------------ decoding in one call */
 
+#define ROOM_MAX (APK_ALLOC_MAX - SLACK) /* content that still fits into a buffer, which is less than 4 GiB in 32 bits */
+
 static int decode_all(const uint8_t *p, size_t n, const apack_zstd_dict *dict, uint64_t max_window, uint64_t max_out, uint8_t *dst, size_t cap,
                       apack_buf *b, size_t *out_n) {
     frame *f;
@@ -722,8 +724,8 @@ static int decode_all(const uint8_t *p, size_t n, const apack_zstd_dict *dict, u
             else p += (size_t)skip, n -= (size_t)skip;
             continue;
         }
-        if (f->has_fcs && f->fcs > max_out - made) {
-            rc = APACK_ERR_LIMIT;
+        if (f->has_fcs && (f->fcs > max_out - made || (b && (made > ROOM_MAX || f->fcs > ROOM_MAX - made)))) {
+            rc = APACK_ERR_LIMIT; /* more than allowed, or than a buffer can ever hold */
             break;
         }
         do {
@@ -741,7 +743,7 @@ static int decode_all(const uint8_t *p, size_t n, const apack_zstd_dict *dict, u
                 b->n = made;
                 if (b->cap - made < want) {
                     if (made / 2 > want) want = made / 2;
-                    if (!made && f->has_fcs && f->fcs < (uint64_t)n * 16) want = (size_t)f->fcs + SLACK; /* believable: at once */
+                    if (!made && f->has_fcs && f->fcs <= ROOM_MAX && f->fcs / 16 < n) want = (size_t)f->fcs + SLACK; /* believable: at once */
                     if ((rc = apk_buf_room(b, want)) != 0) break;
                 }
                 dst = b->p;

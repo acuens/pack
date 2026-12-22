@@ -945,6 +945,75 @@ static void test_zip(void) {
 #undef PATCH32
 #undef RESTORE
     }
+    /* the quadratic bomb: local extra fields that reach over the entries behind them to one and the same
+     * data, which the central directory does not show; in the directory's order and out of it */
+    for (m = 0; m < 2; m++) {
+        enum { N = 5, HEAD = 30 + 1, ENTRY = HEAD + 6 };
+        apack_buf turned;
+        apack_io out;
+        apack_buf b;
+        memset(&turned, 0, sizeof turned);
+        memset(&b, 0, sizeof b);
+        apack_io_buffer(&out, &b);
+        z.n = 0;
+        for (i = 0; i < N; i++) raw_zip_entry(&z, &dir, &"abcde"[i], 1, 0, "", 0, "shared");
+        for (i = 0; i < N; i++) apk_put16(z.p + i * ENTRY + 28, (uint32_t)((N - 1 - i) * ENTRY)); /* all at the last one's data */
+        for (i = 0; m && i < N; i++) apk_buf_put(&turned, dir.p + (N - 1 - i) * 47, 47);
+        if (m) memcpy(dir.p, turned.p, turned.n);
+        raw_zip_end(&z, &dir, N, "");
+        CHECK(!open_zip(&a, &z, NULL) && apack_zip_count(a) == N, "the directory looks sound");
+        for (i = 0; a && i < N; i++) {
+            const size_t k = m ? N - 1 - i : i;
+            const int rc = apack_zip_read(a, k, &p, &pn);
+            CHECK(i == N - 1 ? !rc && same(p, pn, "shared", 6) : rc == APACK_ERR_CORRUPT && !p, "entry %u shares its data: %d", (unsigned)i, rc);
+            apack_free(p);
+            b.n = 0;
+            CHECK(i == N - 1 || (apack_zip_extract(a, k, &out) == APACK_ERR_CORRUPT && apack_zip_extract_to(a, k, g_work) == APACK_ERR_CORRUPT && !b.n), "nor is it extracted");
+        }
+        apack_zip_close(a);
+        /* an extra field up to the next entry is fine, one byte more is not */
+        z.n = 0;
+        raw_zip_entry(&z, &dir, "a", 1, 0, "", 0, "123456789");
+        raw_zip_entry(&z, &dir, "b", 1, 0, "", 0, "last");
+        raw_zip_end(&z, &dir, 2, "");
+        apk_put16(z.p + 28, 5), memcpy(z.p + HEAD + 5, "6789", 4);
+        apk_put32(z.p + z.n - 22 - 2 * 47 + 16, apack_crc32(0, "6789", 4));
+        for (i = 20; i <= 24; i += 4) apk_put32(z.p + z.n - 22 - 2 * 47 + i, 4);
+        CHECK(!open_zip(&a, &z, NULL) && !apack_zip_read(a, 0, &p, &pn) && same(p, pn, "6789", 4), "a local extra field");
+        apack_free(p);
+        apack_zip_close(a);
+        apk_put16(z.p + 28, 6);
+        CHECK(!open_zip(&a, &z, NULL) && apack_zip_read(a, 0, &p, &pn) == APACK_ERR_CORRUPT && !apack_zip_read(a, 1, &p, &pn), "one byte into the next entry");
+        apack_free(p);
+        apack_zip_close(a);
+        apack_free(turned.p), apack_free(b.p);
+    }
+    /* a size of 2^64 - 1 without limits: one more is not 0, which would mean the default limit. The
+     * frame promises 2 GiB and holds one byte. */
+    {
+        uint8_t extra[12], frame[18];
+        apack_limits lim;
+        apack_io out;
+        apack_buf b;
+        size_t cd;
+        memset(&b, 0, sizeof b);
+        apack_io_buffer(&out, &b);
+        lim.max_entry_bytes = lim.max_total_bytes = lim.max_window = APACK_NO_LIMIT;
+        memset(extra, 0xff, sizeof extra), apk_put16(extra, 1), apk_put16(extra + 2, 8);
+        unhex("28b52ffd" "c0" "38" "0000008000000000" "090000" "61", frame, sizeof frame);
+        z.n = 0;
+        raw_zip_entry(&z, &dir, "x", 1, 0, extra, 12, "##################");
+        memcpy(z.p + 31, frame, 18), z.p[8] = 93;
+        cd = z.n;
+        raw_zip_end(&z, &dir, 1, "");
+        z.p[cd + 10] = 93, apk_put32(z.p + cd + 24, 0xffffffffu);
+        CHECK(!open_zip(&a, &z, &lim) && !apack_zip_entry(a, 0, &e) && e.size == APACK_NO_LIMIT, "an entry of 2^64 - 1 bytes");
+        CHECK(apack_zip_extract(a, 0, &out) == APACK_ERR_CORRUPT, "no limit but its own size");
+        apack_zip_close(a);
+        CHECK(!open_zip(&a, &z, NULL) && apack_zip_extract(a, 0, &out) == APACK_ERR_LIMIT, "the default limits");
+        apack_zip_close(a);
+        apack_free(b.p);
+    }
     /* more entries than 16 bits count */
     {
         apack_zip_writer *w;
@@ -1425,6 +1494,64 @@ static void test_disk(void) {
         apack_tar_close(t);
     }
 #endif
+    /* A hard link's target must be a file: a second name for a symbolic link would lead out from
+     * another depth. And symbolic links whose names or targets POSIX and Windows read differently. */
+    {
+        static const struct {
+            int type;
+            const char *name, *link;
+            int posix, windows;
+        } T[] = {{'5', "a/b", "", 0, 0},
+                 {'2', "a/b/c/sym", "../../../x", 0, APACK_ERR_UNSUPPORTED},
+                 {'1', "leak", "a/b/c/sym", APACK_ERR_PATH, APACK_ERR_IO},
+                 {'1', "leak", "a/b", APACK_ERR_PATH, APACK_ERR_PATH},
+                 {'1', "leak", "a/none", APACK_ERR_IO, APACK_ERR_IO},
+                 {'2', "a\\b\\c\\sym", "../../../x", APACK_ERR_PATH, APACK_ERR_PATH},
+                 {'2', "d/k", "..", 0, APACK_ERR_UNSUPPORTED},
+                 {'2', "d/.\\", "k", 0, APACK_ERR_UNSUPPORTED}, /* to POSIX a link to the root */
+                 {'2', "d/leak", ".\\/../x", APACK_ERR_PATH, APACK_ERR_PATH},
+                 {'2', "d/.\\", "../x", APACK_ERR_PATH, APACK_ERR_PATH}};
+        static const char *const GONE[] = {"leak", "d/leak", "a\\b\\c\\sym"};
+        char dir[600], at[700];
+        apack_zip *z;
+        apack_buf zip, cd;
+        memset(&zip, 0, sizeof zip);
+        memset(&cd, 0, sizeof cd);
+        snprintf(dir, sizeof dir, "%.500s/links", g_work);
+        b.n = 0;
+        for (i = 0; i < sizeof T / sizeof *T; i++) raw_tar(&b, T[i].name, T[i].type, T[i].link, 0, "");
+        zeros(&b, 1024);
+        CHECK(!open_tar(&t, &b, NULL), "tar_open");
+        for (i = 0; t && i < sizeof T / sizeof *T; i++) {
+            const int next = apack_tar_next(t, &e), rc = apack_tar_extract_to(t, dir);
+#if defined(_WIN32)
+            CHECK(!next && rc == T[i].windows, "%s to %s: %d", T[i].name, T[i].link, rc);
+#else
+            CHECK(!next && rc == T[i].posix, "%s to %s: %d", T[i].name, T[i].link, rc);
+#endif
+        }
+        apack_tar_close(t);
+        for (i = 0; i < sizeof T / sizeof *T; i++) { /* the same from a ZIP, which has no hard links */
+            int rc = -100;
+            if (T[i].type != '2') continue;
+            zip.n = 0;
+            raw_zip_entry(&zip, &cd, T[i].name, strlen(T[i].name), 0, "", 0, T[i].link);
+            apk_put32(cd.p + 38, 0120777u << 16);
+            raw_zip_end(&zip, &cd, 1, "");
+            if (!open_zip(&z, &zip, NULL)) rc = apack_zip_extract_to(z, 0, dir);
+            apack_zip_close(z);
+#if defined(_WIN32)
+            CHECK(rc == T[i].windows, "%s to %s in a ZIP: %d", T[i].name, T[i].link, rc);
+#else
+            CHECK(rc == T[i].posix, "%s to %s in a ZIP: %d", T[i].name, T[i].link, rc);
+#endif
+        }
+        for (i = 0; i < sizeof GONE / sizeof *GONE; i++) {
+            snprintf(at, sizeof at, "%s/%s", dir, GONE[i]);
+            CHECK(!apk_lstat(at, &st) && st.type == -1, "%s was made", GONE[i]);
+        }
+        apack_free(zip.p);
+    }
     /* no temporary file is left */
     CHECK(!apk_listdir(g_work, &names), "listdir");
     for (i = 0; i < names.n; i += strlen((char *)names.p + i) + 1) CHECK(strncmp((char *)names.p + i, ".apk-", 5), "a temporary file is left: %s", (char *)names.p + i);
@@ -1522,6 +1649,11 @@ static void test_limits(void) {
     CHECK(apack_zstd_decompress(in, 18, NULL, 0, APACK_NO_LIMIT, &p, &n) == APACK_ERR_CORRUPT, "without a limit");
     apk_alloc_stats(NULL, &peak, NULL, NULL);
     CHECK(peak - live() < (int64_t)(2 * MIB), "%u bytes for a promise", (unsigned)(peak - live()));
+    /* more than any buffer can hold: a limit, told by the header; one byte less is only not there */
+    apk_put64(in + 6, (uint64_t)APK_ALLOC_MAX - 31);
+    CHECK(apack_zstd_decompress(in, 18, NULL, 0, APACK_NO_LIMIT, &p, &n) == APACK_ERR_LIMIT && !p && !n, "content over APK_ALLOC_MAX");
+    apk_put64(in + 6, (uint64_t)APK_ALLOC_MAX - 32);
+    CHECK(apack_zstd_decompress(in, 18, NULL, 0, APACK_NO_LIMIT, &p, &n) == APACK_ERR_CORRUPT, "content that would fit");
     /* windows: 128 MiB is the default's edge */
     unhex("28b52ffd" "00" "88" "090000" "61", in, sizeof in);
     CHECK(!apack_zstd_decompress(in, 10, NULL, 0, 0, &p, &n) && n == 1, "a window of 128 MiB");
@@ -1554,7 +1686,10 @@ static void test_paths(void) {
         const char *name, *target;
         int ok;
     } L[] = {{"l", "x", 1}, {"d/l", "../x", 1}, {"d/e/l", "../../x", 1}, {"l", "../x", 0}, {"d/l", "../../x", 0}, {"d/l", "x/../../..", 0},
-             {"l", "/x", 0}, {"l", "", 0}, {"./l", "../x", 0}, {"d//l", "../../x", 0}, {"l", "C:x", 0}, {"d/l", "..\\..\\x", 0}, {"l", "a/b/c", 1}, {"d/l", "x/..", 0}};
+             {"l", "/x", 0}, {"l", "", 0}, {"./l", "../x", 0}, {"d//l", "../../x", 0}, {"l", "C:x", 0}, {"d/l", "..\\..\\x", 0}, {"l", "a/b/c", 1}, {"d/l", "x/..", 0},
+             /* what POSIX and Windows read differently: the smaller depth counts, and both must like the target */
+             {"a\\b\\c\\sym", "../../../x", 0}, {"a\\b\\l", "../x", 0}, {"a\\b\\l", "x", 1}, {"d/.\\", "../x", 0}, {"d/.\\", "x", 1}, {".\\", "x", 0},
+             {"d/e\\f/l", "../../x", 1}, {"d/e\\f/l", "../../../x", 0}, {"d/l", ".\\/../x", 0}, {"d/l", ".\\..\\x", 1}, {"d/e/l", ".../../x", 0}};
     size_t i;
     for (i = 0; i < sizeof GOOD / sizeof *GOOD; i++) CHECK(!apack_path_check(GOOD[i], strlen(GOOD[i])), "%s is fine", GOOD[i]);
     for (i = 0; i < sizeof BAD_NAMES / sizeof *BAD_NAMES; i++) CHECK(apack_path_check(BAD_NAMES[i], strlen(BAD_NAMES[i])) == APACK_ERR_PATH, "%s", BAD_NAMES[i]);

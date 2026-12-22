@@ -183,6 +183,24 @@ for (let i = 0; i < 40000; i++) rle.set([2, 0, 0x10, 0], 6 + 4 * i);
 const roomy = freemem() > 8 * 2 ** 30; // it grows until 32 bits have no more
 if (roomy) check([LIMIT, NOMEM].includes(unzstd(rle, NONE)), "5 GB of output without max_out in 32 bits");
 check(unzstd(rle, 1n << 24n) === LIMIT, "the same with max_out");
+// whole frames of 4 GiB, which is 0 in a size_t, and of the first size too large for a buffer: a limit, not damage
+const frame = (size, blocks) => { // blocks of 128 KiB in 4 bytes each
+  const b = new Uint8Array(14 + 4 * blocks);
+  b.set([0x28, 0xb5, 0x2f, 0xfd, 0xc0, 0x38]), new DataView(b.buffer).setBigUint64(6, size, true);
+  for (let i = 0; i < blocks; i++) b.set([i === blocks - 1 ? 3 : 2, 0, 0x10, 0], 14 + 4 * i);
+  return b;
+};
+const MOST = 2n ** 31n - 1n - 65536n - 32n; // APK_ALLOC_MAX less the slack behind a block
+check(unzstd(frame(2n ** 32n, 32768), NONE) === LIMIT, "a sound frame of 4 GiB in 32 bits");
+for (const size of [MOST + 1n, 2n ** 32n - 32n, 2n ** 32n - 1n, 2n ** 32n + 1n, 2n ** 63n]) check(unzstd(frame(size, 1), NONE) === LIMIT, `a frame that says ${size} bytes`);
+check(unzstd(frame(MOST, 1), NONE) === CORRUPT, "the largest size that fits, and 128 KiB of it");
+if (roomy) { // so much input that 4 GiB are believable: a skippable frame behind
+  const f = frame(2n ** 32n, 32768), n = 270 * 2 ** 20, p = e.apack_alloc(n) >>> 0;
+  check(p !== 0, "270 MiB");
+  mem().set(f, p), view().setUint32(p + f.length, 0x184d2a50, true), view().setUint32(p + f.length + 4, n - f.length - 8, true);
+  check(e.apack_zstd_decompress(p, n, 0, 0n, NONE, cell, cell + 4) === LIMIT, "the same in front of 270 MiB");
+  e.apack_free(p);
+}
 const flipped = zstd(data.text, 3);
 flipped[flipped.length - 1] ^= 1;
 check(unzstd(flipped) === CHECKSUM, "a wrong checksum");
@@ -202,10 +220,38 @@ const before = e.memory.buffer.byteLength;
 for (let i = 0; i < 30; i++) round();
 check(e.memory.buffer.byteLength === before, `memory grew from ${before} to ${e.memory.buffer.byteLength}`);
 
+// ---- the last byte of 4 GiB handed out: the allocator must know that it is full, not start again
+// (an instance of its own; the pages are never touched, so this needs address space, not memory)
+const full = await (async () => {
+  const { exports: f } = await WebAssembly.instantiate(module, {}), TOP = 2 ** 32, HEAD = 16;
+  const alloc = (n) => f.apack_alloc(n) >>> 0, at = (p, n) => new Uint8Array(f.memory.buffer, p, n);
+  const first = alloc(1008);
+  at(first, 1008).fill(0xaa);
+  let top = first + 1008, last = first, lastSize = 1008;
+  while (top < TOP) {
+    const n = Math.min(TOP - top - HEAD, 2 ** 30), p = alloc(n);
+    if (!p) return roomy ? check(false, "4 GiB of memory: stopped at " + top) : false;
+    check(p === top + HEAD, "blocks follow each other");
+    last = p, lastSize = n, top = p + n;
+  }
+  at(last + lastSize - 1, 1)[0] = 0x77;
+  const intact = () => at(first - HEAD, 4)[0] === (1008 + HEAD & 255) && at(first, 1008).every((b) => b === 0xaa) && at(last + lastSize - 1, 1)[0] === 0x77;
+  check(f.memory.buffer.byteLength === TOP && top === TOP, "all 65536 pages, to the last byte");
+  for (const n of [64, 1, 1008, 65536, 2 ** 30]) check(alloc(n) === 0, `apack_alloc(${n}) with 4 GiB in use must fail`);
+  check(intact(), "the first and the last block after that");
+  f.apack_free(last); // what is given back can be had again, and no more
+  const again = alloc(lastSize - 4096), rest = alloc(64);
+  check(again === last && rest > last && rest < TOP && alloc(2 ** 30) === 0, "memory from the list");
+  f.apack_free(rest), f.apack_free(again);
+  check(alloc(lastSize) === last && alloc(64) === 0 && intact(), "the whole last block again");
+  return true;
+})();
+
 if (fails.length) {
   console.log("wasm_host: " + fails.length + " failures");
   process.exit(1);
 }
 console.log(`wasm_host: ${bytes.length} bytes in V8 ${process.versions.v8}, no import; ${checks} checks: self-test, Deflate, zlib, gzip` +
   `${zlib.zstdCompressSync ? ", Zstandard" : ""} against Node both ways, ZIP (3 methods), tar, tar.gz, tar.zst, a read_at of the page's own, FastCDC, ` +
-  `32-bit sizes and bombs${roomy ? ", 5 GB into 4 GiB" : " (5 GB into 4 GiB: skipped, needs 8 GiB free)"}, no memory growth`);
+  `32-bit sizes and bombs${roomy ? ", 5 GB into 4 GiB" : " (5 GB into 4 GiB: skipped, needs 8 GiB free)"}, no memory growth, ` +
+  `${full ? "4 GiB handed out to the last byte" : "(4 GiB handed out: skipped, no room)"}`);
