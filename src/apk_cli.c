@@ -571,7 +571,7 @@ static int cmd_list(cli *c) {
             key(c, "unsafe");
             out(c, e.unsafe ? "true}" : "false}");
         } else {
-            char mode[11] = "?rwxrwxrwx ";
+            char mode[12] = "?rwxrwxrwx ";
             mode[0] = "-dlh?"[e.type];
             for (i = 0; i < 9; i++)
                 if (!(e.mode >> (8 - i) & 1)) mode[1 + i] = '-';
