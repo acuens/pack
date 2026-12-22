@@ -1,12 +1,13 @@
 # Architecture
 
-About 6,700 lines of C99 in eleven files, one header, no dependency. Each layer uses only the ones
-above it.
+About 8,000 lines of C99 in eleven files, one public header, no dependency. The hashes and FastCDC
+use nothing else; the codecs use the hashes; the archives use the codecs; memory and files come from
+`apk_os.c`.
 
 | File | What it holds |
 | --- | --- |
 | `src/apk_internal.h` | shared helpers: little-endian access, bit counting, the codec union |
-| `src/apk_util.c` | allocation (counted and made to fail in test builds), path checks, UTF-8, dates, memory I/O, sorting |
+| `src/apk_util.c` | allocation (counted and made to fail in test builds), path checks, UTF-8, dates, memory I/O, sorting, one call for either codec |
 | `src/apk_hash.c` | CRC-32, CRC-32C, Adler-32, XXH64, BLAKE3 |
 | `src/apk_cdc.c` | FastCDC |
 | `src/apk_deflate.c` | Deflate, zlib, gzip, predictors |
@@ -44,10 +45,13 @@ written the cheapest. Code lengths come from a Huffman tree limited to 15 bits.
 
 Decoding follows RFC 8878 to the letter: every FSE table must add up, every bit stream must end
 exactly at its first bit, repeat codes and treeless literals need a table to repeat, offsets must lie
-in the window or the dictionary, frame sizes and checksums must match. One consequence: a four-stream
-literal section whose streams are not used up exactly is refused, as the RFC demands, where the
-reference decoder's fast path does not look. A window is allocated as data arrives, never because a
-header asks for it, and at most `max_window` (128 MiB) and `max_out` are used.
+in the window or the dictionary, frame sizes and checksums must match. That is
+stricter than the reference decoder, which on damaged data lets three things pass: four-stream
+literals that do not end exactly (its fast path does not look), a last block of no bytes in a frame
+that promised more, and a compressed block of size 0. In millions of mutated frames nothing was
+accepted here that libzstd refuses, and what both accept decodes to the same bytes. A window is
+allocated as data arrives, never because a header asks for it, and at most `max_window` (128 MiB) and
+`max_out` are used.
 
 Encoding: levels 1 to 3 use one or two hash tables, 4 to 9 hash chains with lazy matching, all of
 them trying the last offsets first. Literals and the three sequence codes each take the cheapest of
@@ -86,8 +90,8 @@ file.
 
 Lengths of data that may pass 4 GiB are `uint64_t` on every target. A size that will be allocated is
 compared with `APK_ALLOC_MAX` (a little under half of `SIZE_MAX`) before it is converted or added to;
-products are computed in `uint64_t` or checked by a division. The wasm32 module runs the self-test, round trips and sizes at the edge of 32 bits in
-`test/wasm_host.mjs`.
+products are computed in `uint64_t` or checked by a division. The wasm32 module runs the self-test,
+round trips and sizes at the edge of 32 bits in `test/wasm_host.mjs`.
 
 ## FastCDC
 
