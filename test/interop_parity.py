@@ -485,7 +485,9 @@ def tar_theirs(e, root, files):
             e.count("Python tarfile (%s) -> acuens-pack %s" % (name, kind))
     for tool in ("tar", "bsdtar"):
         if e.tools[tool]:
-            for fmt in ("ustar", "gnu", "pax") if tool == "tar" else ("ustar", "gnutar", "pax"):
+            # macOS and Windows call bsdtar "tar" as well; its name for GNU's format is gnutar
+            bsd = any(s in e.run(e.tools[tool], "--version") for s in (b"bsdtar", b"libarchive"))
+            for fmt in ("ustar", "gnutar" if bsd else "gnu", "pax"):
                 if fmt == "ustar":
                     names = [n for n in files if len(n.encode()) < 90 and n.isascii()]
                 else:
